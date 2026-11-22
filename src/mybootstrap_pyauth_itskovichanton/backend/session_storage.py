@@ -38,7 +38,7 @@ EVENT_LOGOUT = "event-logout"
 EVENT_LOGIN = "event-login"
 
 # Минимальная длина принудительно заданного токена (тесты / регистрация).
-_MIN_FORCED_TOKEN_LEN = 16
+_MIN_FORCED_TOKEN_LEN = 5
 _DEFAULT_SESSION_TTL_SEC = 7 * 24 * 3600
 _TOKEN_BYTES = 32
 
@@ -97,7 +97,7 @@ def _username_key(user: User) -> str:
     """Стабильный ключ пользователя внутри Redis (slug + username)."""
     if user is None:
         return ""
-    return f"slug={user.slug or ''}::username={user.username or ''}"
+    return f"slug=<{user.slug or 'no'}>::username={user.username or ''}"
 
 
 def _without_password(user: User | None) -> User | None:
@@ -107,6 +107,12 @@ def _without_password(user: User | None) -> User | None:
     clone = deepcopy(user)
     clone.password = None
     return clone
+
+
+def _prepare_session(session: Session) -> Session:
+    if session is None:
+        return session
+    return Session(token=session.token, account=_without_password(session.account))
 
 
 @bean(session_ttl_sec=("auth.session_ttl_sec", int, _DEFAULT_SESSION_TTL_SEC))
@@ -133,18 +139,13 @@ class RedisSessionStorage(SessionStorage):
             hname="auth:sessions",
             key_prefix="ts",
             deserializer=self._deserialize_session,
-            pre_serializer=self._prepare_session,
+            pre_serializer=_prepare_session,
         )
         self.username_to_token = self.redis_service.make_map(
             _TokenRef,
             hname="auth:user_tokens",
             key_prefix="ut",
         )
-
-    def _prepare_session(self, session: Session) -> Session:
-        if session is None:
-            return session
-        return Session(token=session.token, account=_without_password(session.account))
 
     def _deserialize_session(self, _value_class, value_dict: dict) -> Session:
         account_raw = (value_dict or {}).get("account")
