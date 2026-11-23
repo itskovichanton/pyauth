@@ -7,9 +7,11 @@ from types import SimpleNamespace
 
 import redis
 
+from src.mybootstrap_core_itskovichanton.events import event_bus
 from src.mybootstrap_core_itskovichanton.redis_service import RedisConfig, RedisService
 from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException
 from src.mybootstrap_pyauth_itskovichanton.backend.session_storage import (
+    EVENT_EXPIRED,
     RedisSessionStorage,
     SimpleTokenFactory,
 )
@@ -86,7 +88,7 @@ class RedisSessionStorageTest(unittest.TestCase):
 
     def test_forced_token_too_short_rejected(self):
         with self.assertRaises(CoreException):
-            self.storage.assign_session(self.user, forced_session_token="short")
+            self.storage.assign_session(self.user, forced_session_token="shrt")
 
     def test_expired_session_is_removed(self):
         self.storage._ttl = 1
@@ -98,6 +100,26 @@ class RedisSessionStorageTest(unittest.TestCase):
         )
         self.assertEqual(self.storage.get_username_to_token_storage(), {})
         self.assertEqual(self.storage.get_token_to_session_storage(), {})
+
+    def test_expired_emits_event(self):
+        self.storage._ttl = 1
+        session = self.storage.assign_session(self.user)
+        got = []
+
+        def on_expired(session):
+            got.append(session)
+
+        event_bus.add_event(on_expired, EVENT_EXPIRED)
+        try:
+            time.sleep(1.2)
+            self.assertIsNone(self.storage.find_session(Session(token=session.token)))
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0].token, session.token)
+            self.assertEqual(got[0].account.username, "alice")
+            self.assertIsNone(self.storage.find_session(Session(token=session.token)))
+            self.assertEqual(len(got), 1)
+        finally:
+            event_bus.remove_event(on_expired.__name__, EVENT_EXPIRED)
 
     def test_refresh_extends_ttl(self):
         self.storage._ttl = 2

@@ -30,6 +30,7 @@ class Session:
 
     token: str = None
     account: User = None
+    expires_at: float = None
 
 
 @dataclass(frozen=True)

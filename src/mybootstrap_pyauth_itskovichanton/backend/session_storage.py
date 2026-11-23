@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+import time
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from typing import Callable, Protocol
@@ -36,6 +37,11 @@ from src.mybootstrap_pyauth_itskovichanton.entities import Session, User
 
 EVENT_LOGOUT = "session:event-logout"
 EVENT_LOGIN = "session:event-login"
+EVENT_EXPIRED = "session:event-expired"
+
+# Ключ Redis живёт дольше логического срока, чтобы find_session успел прочитать
+# протухшую сессию, удалить обе map и послать EVENT_EXPIRED.
+_REDIS_TTL_GRACE_SEC = 60
 
 # Минимальная длина принудительно заданного токена (тесты / регистрация).
 _MIN_FORCED_TOKEN_LEN = 5
@@ -112,7 +118,11 @@ def _without_password(user: User | None) -> User | None:
 def _prepare_session(session: Session) -> Session:
     if session is None:
         return session
-    return Session(token=session.token, account=_without_password(session.account))
+    return Session(
+        token=session.token,
+        account=_without_password(session.account),
+        expires_at=session.expires_at,
+    )
 
 
 @bean(session_ttl_sec=("auth.session_ttl_sec", int, _DEFAULT_SESSION_TTL_SEC))
@@ -159,7 +169,11 @@ class RedisSessionStorage(SessionStorage):
             )
         elif is_dataclass(account_raw) and account_raw is not None:
             account = _without_password(account_raw)
-        return Session(token=(value_dict or {}).get("token"), account=account)
+        return Session(
+            token=(value_dict or {}).get("token"),
+            account=account,
+            expires_at=(value_dict or {}).get("expires_at"),
+        )
 
     def set_user_class(self, user_class=User):
         """Подменяет класс ``account`` (наследник ``User`` в конкретных сервисах)."""
@@ -170,13 +184,18 @@ class RedisSessionStorage(SessionStorage):
         Ищет сессию по токену или по username/slug аккаунта.
 
         ``refresh=True`` заново отсчитывает TTL от текущего момента.
-        Протухшая сессия (ключа уже нет) и битая ссылка username→token удаляются, метод возвращает None.
+        Протухшая сессия удаляется из обеих map, шлётся ``EVENT_EXPIRED``, метод возвращает None.
         """
         if not criteria:
             return None
 
         session = self._lookup(criteria)
-        if session is None or not refresh:
+        if session is None:
+            return None
+        if self._is_expired(session):
+            self._expire(session)
+            return None
+        if not refresh:
             return session
 
         with self.lock:
@@ -184,6 +203,9 @@ class RedisSessionStorage(SessionStorage):
             if current is None:
                 if session.account:
                     self.username_to_token.delete(_username_key(session.account))
+                return None
+            if self._is_expired(current):
+                self._drop_and_emit_expired(current)
                 return None
             self._write_session(current)
             return current
@@ -207,15 +229,43 @@ class RedisSessionStorage(SessionStorage):
         self.username_to_token.delete(user_key)
         return None
 
+    def _is_expired(self, session: Session) -> bool:
+        return bool(session and session.expires_at and session.expires_at <= time.time())
+
+    def _expire(self, session: Session) -> None:
+        """Удаляет протухшую сессию и шлёт ``EVENT_EXPIRED`` (аналог logout)."""
+        with self.lock:
+            current = self.token_to_session.get(session.token) if session.token else None
+            if current is None:
+                if session.account:
+                    self.username_to_token.delete(_username_key(session.account))
+                return
+            if not self._is_expired(current):
+                return
+            self._drop_and_emit_expired(current)
+
+    def _drop_and_emit_expired(self, session: Session) -> None:
+        self.token_to_session.delete(session.token)
+        if session.account:
+            self.username_to_token.delete(_username_key(session.account))
+        event_bus.emit(EVENT_EXPIRED, session=session)
+
+    def _redis_ttl(self) -> int | None:
+        if not self._ttl:
+            return None
+        return self._ttl + _REDIS_TTL_GRACE_SEC
+
     def _write_session(self, session: Session) -> None:
+        session.expires_at = time.time() + self._ttl if self._ttl else None
+        redis_ttl = self._redis_ttl()
         account = session.account
         if account is not None:
             self.username_to_token.set(
                 _username_key(account),
                 _TokenRef(token=session.token),
-                ttl=self._ttl,
+                ttl=redis_ttl,
             )
-        self.token_to_session.set(session.token, session, ttl=self._ttl)
+        self.token_to_session.set(session.token, session, ttl=redis_ttl)
 
     def logout(self, criteria: Session) -> Session | None:
         """Удаляет сессию по токену или пользователю и шлёт ``EVENT_LOGOUT``."""
@@ -279,7 +329,7 @@ class RedisSessionStorage(SessionStorage):
                 return None
             updater(session)
             session.account = _without_password(session.account)
-            self.token_to_session.set(token, session, ttl=self._ttl)
+            self._write_session(session)
             return session
 
     def get_token_to_session_storage(self) -> dict:
