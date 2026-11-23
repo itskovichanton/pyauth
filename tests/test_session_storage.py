@@ -88,6 +88,29 @@ class RedisSessionStorageTest(unittest.TestCase):
         with self.assertRaises(CoreException):
             self.storage.assign_session(self.user, forced_session_token="short")
 
+    def test_expired_session_is_removed(self):
+        self.storage._ttl = 1
+        session = self.storage.assign_session(self.user)
+        time.sleep(1.3)
+        self.assertIsNone(self.storage.find_session(Session(token=session.token)))
+        self.assertIsNone(
+            self.storage.find_session(Session(account=User(username="alice", slug="a")))
+        )
+        self.assertEqual(self.storage.get_username_to_token_storage(), {})
+        self.assertEqual(self.storage.get_token_to_session_storage(), {})
+
+    def test_refresh_extends_ttl(self):
+        self.storage._ttl = 2
+        session = self.storage.assign_session(self.user)
+        time.sleep(1.2)
+        found = self.storage.find_session(Session(token=session.token), refresh=True)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.token, session.token)
+        time.sleep(1.2)
+        still = self.storage.find_session(Session(token=session.token))
+        self.assertIsNotNone(still)
+        self.assertEqual(still.token, session.token)
+
     def test_password_not_stored_in_dump(self):
         self.storage.assign_session(self.user)
         dump = self.storage.get_token_to_session_storage()

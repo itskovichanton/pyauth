@@ -15,7 +15,7 @@
 * токен — ``secrets.token_urlsafe``, не MD5;
 * в Redis не кладётся ``User.password`` (даже хэш);
 * ``logout_all`` чистит только эти две map, а не весь Redis (``FLUSHDB`` недопустим);
-* у сессии есть TTL (``auth.session_ttl_sec``, по умолчанию 7 суток).
+* у сессии есть TTL (``auth.session_ttl_sec``, по умолчанию 2 часа).
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from dataclasses import dataclass, is_dataclass
 from typing import Callable, Protocol
 
 import dacite
-from src.mbulak_tools.events import event_bus
+from src.mybootstrap_core_itskovichanton.events import event_bus
 from src.mybootstrap_core_itskovichanton.redis_service import RedisService
 from src.mybootstrap_ioc_itskovichanton.config import ConfigService
 from src.mybootstrap_ioc_itskovichanton.ioc import bean
@@ -34,12 +34,12 @@ from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException
 
 from src.mybootstrap_pyauth_itskovichanton.entities import Session, User
 
-EVENT_LOGOUT = "event-logout"
-EVENT_LOGIN = "event-login"
+EVENT_LOGOUT = "session:event-logout"
+EVENT_LOGIN = "session:event-login"
 
 # Минимальная длина принудительно заданного токена (тесты / регистрация).
 _MIN_FORCED_TOKEN_LEN = 5
-_DEFAULT_SESSION_TTL_SEC = 7 * 24 * 3600
+_DEFAULT_SESSION_TTL_SEC = 2 * 3600
 _TOKEN_BYTES = 32
 
 
@@ -68,7 +68,7 @@ class SimpleTokenFactory(TokenFactory):
 class SessionStorage(Protocol):
     """Контракт хранилища сессий (поиск, вход, выход, дамп для админки)."""
 
-    def find_session(self, criteria: Session) -> Session:
+    def find_session(self, criteria: Session, refresh: bool = False) -> Session:
         ...
 
     def logout(self, session: Session) -> Session:
@@ -165,18 +165,38 @@ class RedisSessionStorage(SessionStorage):
         """Подменяет класс ``account`` (наследник ``User`` в конкретных сервисах)."""
         self._user_class = user_class or User
 
-    def find_session(self, criteria: Session) -> Session | None:
-        """Ищет сессию по токену или по username/slug аккаунта. Битые ссылки username→token чистятся."""
+    def find_session(self, criteria: Session, refresh: bool = False) -> Session | None:
+        """
+        Ищет сессию по токену или по username/slug аккаунта.
+
+        ``refresh=True`` заново отсчитывает TTL от текущего момента.
+        Протухшая сессия (ключа уже нет) и битая ссылка username→token удаляются, метод возвращает None.
+        """
         if not criteria:
             return None
 
+        session = self._lookup(criteria)
+        if session is None or not refresh:
+            return session
+
+        with self.lock:
+            current = self.token_to_session.get(session.token)
+            if current is None:
+                if session.account:
+                    self.username_to_token.delete(_username_key(session.account))
+                return None
+            self._write_session(current)
+            return current
+
+    def _lookup(self, criteria: Session) -> Session | None:
         if criteria.token:
             return self.token_to_session.get(criteria.token)
 
         if not criteria.account:
             return None
 
-        ref = self.username_to_token.get(_username_key(criteria.account))
+        user_key = _username_key(criteria.account)
+        ref = self.username_to_token.get(user_key)
         token = ref.token if ref else None
         if not token:
             return None
@@ -184,8 +204,18 @@ class RedisSessionStorage(SessionStorage):
         session = self.token_to_session.get(token)
         if session:
             return session
-        self.username_to_token.delete(_username_key(criteria.account))
+        self.username_to_token.delete(user_key)
         return None
+
+    def _write_session(self, session: Session) -> None:
+        account = session.account
+        if account is not None:
+            self.username_to_token.set(
+                _username_key(account),
+                _TokenRef(token=session.token),
+                ttl=self._ttl,
+            )
+        self.token_to_session.set(session.token, session, ttl=self._ttl)
 
     def logout(self, criteria: Session) -> Session | None:
         """Удаляет сессию по токену или пользователю и шлёт ``EVENT_LOGOUT``."""
@@ -227,8 +257,7 @@ class RedisSessionStorage(SessionStorage):
             new_token = forced_session_token or self._calc_new_token(user)
             session = Session(token=new_token, account=_without_password(user))
 
-            self.username_to_token.set(_username_key(user), _TokenRef(token=new_token), ttl=self._ttl)
-            self.token_to_session.set(new_token, session, ttl=self._ttl)
+            self._write_session(session)
             event_bus.emit(EVENT_LOGIN, session=session)
 
         return session

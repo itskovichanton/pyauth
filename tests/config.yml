@@ -28,6 +28,9 @@ loggers:
 redis:
   host: 192.168.200.156
 
+auth:
+  session_ttl_sec: 7200
+
 prod:
   qcb:
     version: 1
