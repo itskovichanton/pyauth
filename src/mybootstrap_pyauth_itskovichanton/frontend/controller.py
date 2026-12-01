@@ -145,22 +145,28 @@ class AuthController:
     logout_all_action: LogoutAllAction
 
     async def _execute_if_admin(self, action: Action, caller):
-        """Прогоняет action только если Caller — admin (через GetUser + CheckCallerRole)."""
+        """Прогоняет action только если Caller — admin (через Login + CheckCallerRole)."""
+
+        # Login вместо GetUser, т.к. GetUser ищет сессию по username, и любой
+        # может дёрнуть ручку админа по его username, если у него есть сессия.
         return await self.action_runner.run(
-            self.get_user_action,
+            self.login_action,
             CheckCallerRoleAction(required_role="admin", fail_msg="Не достаточно прав"),
             action,
-            call=caller,
+            call=caller.auth_args,
         )
 
     async def logout_all(self, caller: Caller) -> Result:
         return await self._execute_if_admin(action=self.logout_all_action, caller=caller)
 
     async def get_user(self, caller: Caller, username: str = None, token: str = None) -> Result:
-        return await self._execute_if_admin(
-            action=self.get_user_action,
-            caller=GetUserActionParams(session=caller.session, username=username, token=token),
-        )
+        def _run(session: Session) -> Any:
+            # ищем сессию, как раньше.
+            params = GetUserActionParams(session=session, username=username, token=token)
+            return self.get_user_action.run(params=params)
+
+        # админом должен быть именно caller, не username.
+        return await self._execute_if_admin(action=_run, caller=caller)
 
     async def get_user_to_token(self, caller: Caller) -> Result:
         return await self._execute_if_admin(action=self.get_user_to_token_action, caller=caller)
