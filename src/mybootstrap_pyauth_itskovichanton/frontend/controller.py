@@ -112,8 +112,8 @@ class GetTokenToSessionStorageAction(Action):
 class CheckCallerRoleAction(Action):
     """Проверка роли и/или IP аккаунта. Не bean: создаётся с конкретными required_*."""
 
-    def __init__(self, required_role: str = None, required_ips: list[str] = None, fail_msg: str = None):
-        self.required_role = required_role
+    def __init__(self, required_role: str | list[str] = None, required_ips: list[str] = None, fail_msg: str = None):
+        self.required_role = [required_role] if isinstance(required_role, str) else required_role
         self.required_ips = required_ips
         self.fail_msg = fail_msg
 
@@ -126,7 +126,7 @@ class CheckCallerRoleAction(Action):
         if isinstance(params, Session):
             params = params.account
 
-        if (self.required_role and (not (params and params.role == self.required_role))) or \
+        if (self.required_role and (not (params and params.role in self.required_role))) or \
                 (self.required_ips and (not params or params.ip not in self.required_ips)):
             raise CoreException(reason=ERR_REASON_ACCESS_DENIED, message=self.fail_msg)
 
