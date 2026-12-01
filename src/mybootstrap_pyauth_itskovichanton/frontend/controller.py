@@ -1,9 +1,13 @@
 """MVC-actions и AuthController: login и админские операции над сессиями."""
+import functools
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
+
+from fastapi.concurrency import run_in_threadpool
 
 from src.mybootstrap_ioc_itskovichanton.ioc import bean
-from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException, ERR_REASON_ACCESS_DENIED
+from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException, \
+    ERR_REASON_ACCESS_DENIED, ERR_REASON_AUTH_REQUIRED
 from src.mybootstrap_mvc_itskovichanton.pipeline import Action, ActionRunner, Result
 
 from src.mybootstrap_pyauth_itskovichanton.backend.auth import Authentificator
@@ -113,7 +117,7 @@ class CheckCallerRoleAction(Action):
     """Проверка роли и/или IP аккаунта. Не bean: создаётся с конкретными required_*."""
 
     def __init__(self, required_role: str | list[str] = None, required_ips: list[str] = None, fail_msg: str = None):
-        self.required_role = [required_role] if isinstance(required_role, str) else required_role
+        self.required_role = (required_role,) if isinstance(required_role, str) else required_role
         self.required_ips = required_ips
         self.fail_msg = fail_msg
 
@@ -176,3 +180,31 @@ class AuthController:
 
     async def login(self, auth_args: AuthArgs) -> Result:
         return await self.action_runner.run(self.login_action, call=auth_args)
+
+
+def with_role(*roles: str, fail_msg: str = "Недостаточно прав") -> Callable[[Callable], Callable]:
+    """
+    Декоратор для ручек контроллера, где неудобно вызывать экшн в цепочке из-за аргументов.
+    Дёргает ручку после входа и проверки, что пользователь в одной из ролей.
+    Ждёт login_action: LoginAction и action_runner: ActionRunner в контроллере.
+    Заменяет ошибки входа на 401.
+    run_in_threadpool, чтобы запросы не блокировали event loop.
+    """
+
+    def decorator(handle):
+        @functools.wraps(handle)
+        async def wrapper(self, caller: Caller, *args, **kwargs):
+            def _check():
+                try:
+                    session = self.login_action.run(caller.auth_args)
+                except CoreException as e:
+                    raise CoreException(e.message, reason=ERR_REASON_AUTH_REQUIRED, cause=e) from e
+                return CheckCallerRoleAction(required_role=roles, fail_msg=fail_msg).run(session)
+
+            async def _run(*_):
+                await run_in_threadpool(_check)
+                return await handle(self, caller, *args, **kwargs)
+
+            return await self.action_runner.run(_run)
+        return wrapper
+    return decorator
