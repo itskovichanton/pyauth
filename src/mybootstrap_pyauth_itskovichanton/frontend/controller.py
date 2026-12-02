@@ -1,9 +1,10 @@
 """MVC-actions и AuthController: login и админские операции над сессиями."""
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from src.mybootstrap_ioc_itskovichanton.ioc import bean
-from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException, ERR_REASON_ACCESS_DENIED
+from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException, \
+    ERR_REASON_ACCESS_DENIED, ERR_REASON_AUTH_REQUIRED
 from src.mybootstrap_mvc_itskovichanton.pipeline import Action, ActionRunner, Result
 
 from src.mybootstrap_pyauth_itskovichanton.backend.auth import Authentificator
@@ -131,6 +132,38 @@ class CheckCallerRoleAction(Action):
             raise CoreException(reason=ERR_REASON_ACCESS_DENIED, message=self.fail_msg)
 
         return passed_params
+
+
+@dataclass
+class RunWithRoleCall:
+    action: Action | Callable
+    args: Any
+    caller: Caller
+    role: list[str] | str | None = None
+    fail_msg: str = "Недостаточно прав"
+
+
+@bean
+class RunWithRoleAction(Action):
+    """
+    Обёртка для других экшенов.
+    Авторизует пользователя, проверяет роль, потом выполняет экшн.
+    Оборачивает ошибки входа в 401.
+    """
+    login_action: LoginAction
+
+    def run(self, call: RunWithRoleCall) -> Any:
+        try:
+            session = self.login_action.run(call.caller.auth_args)
+        except CoreException as e:
+            raise CoreException(e.message, reason=ERR_REASON_AUTH_REQUIRED, cause=e) from e
+
+        CheckCallerRoleAction(required_role=call.role, fail_msg=call.fail_msg).run(session)
+
+        if isinstance(call.action, Action):
+            call.action = call.action.run
+
+        return call.action(call.args)
 
 
 @bean
