@@ -12,6 +12,7 @@ from src.mybootstrap_core_itskovichanton.redis_service import RedisConfig, Redis
 from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException
 from src.mybootstrap_pyauth_itskovichanton.backend.session_storage import (
     EVENT_EXPIRED,
+    EVENT_LOGOUT,
     RedisSessionStorage,
     SimpleTokenFactory,
 )
@@ -74,6 +75,35 @@ class RedisSessionStorageTest(unittest.TestCase):
         self.assertIsNone(self.storage.find_session(Session(token=first.token)))
         found = self.storage.find_session(Session(account=User(username="alice", slug="a")))
         self.assertEqual(found.token, second.token)
+
+    def test_second_device_logs_out_first(self):
+        first = self.storage.assign_session(self.user)
+        logged_out = []
+
+        def on_logout(session):
+            logged_out.append(session)
+
+        event_bus.add_event(on_logout, EVENT_LOGOUT)
+        try:
+            second = self.storage.assign_session(self.user)
+            self.assertEqual(len(logged_out), 1)
+            self.assertEqual(logged_out[0].token, first.token)
+            self.assertEqual(logged_out[0].account.username, "alice")
+            self.assertIsNone(self.storage.find_session(Session(token=first.token)))
+            found = self.storage.find_session(Session(token=second.token))
+            self.assertEqual(found.token, second.token)
+        finally:
+            event_bus.remove_event(on_logout.__name__, EVENT_LOGOUT)
+
+    def test_forced_token_logs_out_previous_device(self):
+        first = self.storage.assign_session(self.user)
+        second = self.storage.assign_session(self.user, forced_session_token="device-2-token")
+        self.assertEqual(second.token, "device-2-token")
+        self.assertIsNone(self.storage.find_session(Session(token=first.token)))
+        self.assertEqual(
+            self.storage.find_session(Session(token=second.token)).token,
+            second.token,
+        )
 
     def test_logout(self):
         session = self.storage.assign_session(self.user)

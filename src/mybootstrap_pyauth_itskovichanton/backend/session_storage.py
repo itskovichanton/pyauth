@@ -288,7 +288,8 @@ class RedisSessionStorage(SessionStorage):
 
     def assign_session(self, user: User, forced_session_token: str = None) -> Session:
         """
-        Создаёт новую сессию: старая для этого пользователя закрывается.
+        Создаёт новую сессию. Прежняя сессия этого username закрывается в том же lock
+        и уходит как ``EVENT_LOGOUT``, так что вход со второго устройства выкидывает первое.
 
         ``forced_session_token`` — только для тестов/миграций, должен быть достаточно длинным.
         """
@@ -301,9 +302,8 @@ class RedisSessionStorage(SessionStorage):
                     message=f"Принудительный токен короче {_MIN_FORCED_TOKEN_LEN} символов",
                 )
 
-        self.logout(Session(account=user, token=forced_session_token))
-
         with self.lock:
+            self._logout_account(user)
             new_token = forced_session_token or self._calc_new_token(user)
             session = Session(token=new_token, account=_without_password(user))
 
@@ -311,6 +311,24 @@ class RedisSessionStorage(SessionStorage):
             event_bus.emit(EVENT_LOGIN, session=session)
 
         return session
+
+    def _logout_account(self, user: User) -> Session | None:
+        """
+        Закрывает текущую сессию этого username.
+
+        Вызывать только под ``self.lock``. Живая сессия уходит как ``EVENT_LOGOUT``
+        (второй вход с того же имени выкидывает первое устройство). Протухшая — как ``EVENT_EXPIRED``.
+        """
+        previous = self._lookup(Session(account=user))
+        if previous is None:
+            return None
+        if self._is_expired(previous):
+            self._drop_and_emit_expired(previous)
+            return previous
+        self.token_to_session.delete(previous.token)
+        self.username_to_token.delete(_username_key(user))
+        event_bus.emit(EVENT_LOGOUT, session=previous)
+        return previous
 
     def _calc_new_token(self, user: User) -> str:
         """Генерирует токен, которого ещё нет в ``token_to_session`` (коллизии практически невозможны)."""
