@@ -1,9 +1,10 @@
 """MVC-actions и AuthController: login и админские операции над сессиями."""
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from src.mybootstrap_ioc_itskovichanton.ioc import bean
-from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException, ERR_REASON_ACCESS_DENIED
+from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException, \
+    ERR_REASON_ACCESS_DENIED, ERR_REASON_AUTH_REQUIRED
 from src.mybootstrap_mvc_itskovichanton.pipeline import Action, ActionRunner, Result
 
 from src.mybootstrap_pyauth_itskovichanton.backend.auth import Authentificator
@@ -112,8 +113,8 @@ class GetTokenToSessionStorageAction(Action):
 class CheckCallerRoleAction(Action):
     """Проверка роли и/или IP аккаунта. Не bean: создаётся с конкретными required_*."""
 
-    def __init__(self, required_role: str = None, required_ips: list[str] = None, fail_msg: str = None):
-        self.required_role = required_role
+    def __init__(self, required_role: str | list[str] = None, required_ips: list[str] = None, fail_msg: str = None):
+        self.required_role = [required_role] if isinstance(required_role, str) else required_role
         self.required_ips = required_ips
         self.fail_msg = fail_msg
 
@@ -126,11 +127,43 @@ class CheckCallerRoleAction(Action):
         if isinstance(params, Session):
             params = params.account
 
-        if (self.required_role and (not (params and params.role == self.required_role))) or \
+        if (self.required_role and (not (params and params.role in self.required_role))) or \
                 (self.required_ips and (not params or params.ip not in self.required_ips)):
             raise CoreException(reason=ERR_REASON_ACCESS_DENIED, message=self.fail_msg)
 
         return passed_params
+
+
+@dataclass
+class RunWithRoleCall:
+    action: Action | Callable
+    args: Any
+    caller: Caller
+    role: list[str] | str | None = None
+    fail_msg: str = "Недостаточно прав"
+
+
+@bean
+class RunWithRoleAction(Action):
+    """
+    Обёртка для других экшенов.
+    Авторизует пользователя, проверяет роль, потом выполняет экшн.
+    Оборачивает ошибки входа в 401.
+    """
+    login_action: LoginAction
+
+    def run(self, call: RunWithRoleCall) -> Any:
+        try:
+            session = self.login_action.run(call.caller.auth_args)
+        except CoreException as e:
+            raise CoreException(e.message, reason=ERR_REASON_AUTH_REQUIRED, cause=e) from e
+
+        CheckCallerRoleAction(required_role=call.role, fail_msg=call.fail_msg).run(session)
+
+        if isinstance(call.action, Action):
+            call.action = call.action.run
+
+        return call.action(call.args)
 
 
 @bean
@@ -145,22 +178,28 @@ class AuthController:
     logout_all_action: LogoutAllAction
 
     async def _execute_if_admin(self, action: Action, caller):
-        """Прогоняет action только если Caller — admin (через GetUser + CheckCallerRole)."""
+        """Прогоняет action только если Caller — admin (через Login + CheckCallerRole)."""
+
+        # Login вместо GetUser, т.к. GetUser ищет сессию по username, и любой
+        # может дёрнуть ручку админа по его username, если у него есть сессия.
         return await self.action_runner.run(
-            self.get_user_action,
+            self.login_action,
             CheckCallerRoleAction(required_role="admin", fail_msg="Не достаточно прав"),
             action,
-            call=caller,
+            call=caller.auth_args,
         )
 
     async def logout_all(self, caller: Caller) -> Result:
         return await self._execute_if_admin(action=self.logout_all_action, caller=caller)
 
     async def get_user(self, caller: Caller, username: str = None, token: str = None) -> Result:
-        return await self._execute_if_admin(
-            action=self.get_user_action,
-            caller=GetUserActionParams(session=caller.session, username=username, token=token),
-        )
+        def _run(session: Session) -> Any:
+            # ищем сессию, как раньше.
+            params = GetUserActionParams(session=session, username=username, token=token)
+            return self.get_user_action.run(params=params)
+
+        # админом должен быть именно caller, не username.
+        return await self._execute_if_admin(action=_run, caller=caller)
 
     async def get_user_to_token(self, caller: Caller) -> Result:
         return await self._execute_if_admin(action=self.get_user_to_token_action, caller=caller)
