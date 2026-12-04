@@ -261,8 +261,8 @@ class RedisSessionStorage(SessionStorage):
         account = session.account
         if account is not None:
             self.username_to_token.set(
-                _username_key(account),
-                _TokenRef(token=session.token),
+                key=_username_key(account),
+                value=_TokenRef(token=session.token),
                 ttl=redis_ttl,
             )
         self.token_to_session.set(session.token, session, ttl=redis_ttl)
