@@ -9,14 +9,17 @@ import redis
 
 from src.mybootstrap_core_itskovichanton.events import event_bus
 from src.mybootstrap_core_itskovichanton.redis_service import RedisConfig, RedisService
+from src.mybootstrap_core_itskovichanton.validation import ValidationException
 from src.mybootstrap_mvc_itskovichanton.exceptions import CoreException
+from src.mybootstrap_pyauth_itskovichanton.backend.auth import AuthentificatorImpl, StraightPasswordValidator
 from src.mybootstrap_pyauth_itskovichanton.backend.session_storage import (
     EVENT_EXPIRED,
     EVENT_LOGOUT,
     RedisSessionStorage,
     SimpleTokenFactory,
 )
-from src.mybootstrap_pyauth_itskovichanton.entities import Session, User
+from src.mybootstrap_pyauth_itskovichanton.backend.user_repo import InMemUserRepo
+from src.mybootstrap_pyauth_itskovichanton.entities import AuthArgs, Session, User
 
 
 class _Cfg:
@@ -94,6 +97,43 @@ class RedisSessionStorageTest(unittest.TestCase):
             self.assertEqual(found.token, second.token)
         finally:
             event_bus.remove_event(on_logout.__name__, EVENT_LOGOUT)
+
+    def test_login_from_another_ip_kicks_previous_token(self):
+        """A later login of the same username from another IP must drop the previous sessionToken."""
+        user = User(
+            username="alice",
+            password="secret",
+            role="regular-user",
+            slug="a",
+            ip="10.0.0.1",
+        )
+        repo = InMemUserRepo()
+        repo.put(user)
+        auth = AuthentificatorImpl(
+            user_repo=repo,
+            session_storage=self.storage,
+            password_validator=StraightPasswordValidator(),
+        )
+
+        first = auth.login(AuthArgs(username="alice", password="secret"))
+        self.assertTrue(first.token)
+        self.assertEqual(first.account.ip, "10.0.0.1")
+        self.assertIsNotNone(self.storage.find_session(Session(token=first.token)))
+
+        user.ip = "10.0.0.2"
+        second = auth.login(AuthArgs(username="alice", password="secret"))
+        self.assertTrue(second.token)
+        self.assertNotEqual(first.token, second.token)
+        self.assertEqual(second.account.ip, "10.0.0.2")
+
+        self.assertIsNone(self.storage.find_session(Session(token=first.token)))
+        with self.assertRaises(ValidationException):
+            auth.login(AuthArgs(session_token=first.token))
+
+        current = auth.login(AuthArgs(session_token=second.token))
+        self.assertEqual(current.token, second.token)
+        self.assertEqual(current.account.ip, "10.0.0.2")
+        self.assertEqual(current.account.username, "alice")
 
     def test_forced_token_logs_out_previous_device(self):
         first = self.storage.assign_session(self.user)
