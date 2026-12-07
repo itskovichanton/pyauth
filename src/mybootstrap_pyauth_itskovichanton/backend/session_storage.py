@@ -45,7 +45,7 @@ _REDIS_TTL_GRACE_SEC = 60
 
 # Минимальная длина принудительно заданного токена (тесты / регистрация).
 _MIN_FORCED_TOKEN_LEN = 5
-_DEFAULT_SESSION_TTL_SEC = 2 * 3600
+_DEFAULT_SESSION_TTL_SEC = 0
 _TOKEN_BYTES = 32
 
 
